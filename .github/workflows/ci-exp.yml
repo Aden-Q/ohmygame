@@ -1,0 +1,84 @@
+name: CI experiment
+
+# Temporary, fork only: measures two races in test/preview.test.ts on GitHub's runners. Never sent upstream.
+on:
+  push:
+    branches: ["ci-exp/**"]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-exp-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  # How soon a recording has data, and whether an upload returns before the page has read its files.
+  probe:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest]
+        sample: [1, 2, 3]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+      - run: bun install --frozen-lockfile
+      - name: Browser for omg play
+        working-directory: packages/engine
+        run: bunx playwright-core install ${{ runner.os == 'Linux' && '--with-deps' || '' }} chromium-headless-shell
+      - run: bunx vitest run --silent=false test/zz-probe-record.test.ts test/zz-probe-upload.test.ts
+        env:
+          PROBE_ROUNDS: "10"
+
+  # The whole suite five times a job, as `bun run check` runs it: `base` has dev's test file, `fixed` has both fixes.
+  repeat:
+    # After the probes, so the few macOS runners there are reach them first.
+    needs: probe
+    if: always()
+    strategy:
+      fail-fast: false
+      matrix:
+        variant: [fixed]
+        shard: [1, 2]
+    runs-on: macos-latest
+    timeout-minutes: 55
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 2
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: crates/omg
+      - run: bun install --frozen-lockfile
+      - name: Browser for omg play
+        working-directory: packages/engine
+        run: bunx playwright-core install chromium-headless-shell
+      - run: cargo build --manifest-path crates/omg/Cargo.toml
+      - name: dev's test file
+        if: matrix.variant == 'base'
+        run: git checkout HEAD^ -- test/preview.test.ts
+      - run: rm test/zz-probe-*.test.ts
+      - name: Whole suite, five times
+        run: |
+          mkdir -p results
+          for i in 1 2 3 4 5; do
+            bunx vitest run --reporter=json --outputFile=results/run-$i.json > results/run-$i.log 2>&1 || true
+            tail -n 6 results/run-$i.log
+          done
+          node zz-tally.mjs results
+        env:
+          VARIANT: ${{ matrix.variant }}
+          SHARD: ${{ matrix.shard }}
