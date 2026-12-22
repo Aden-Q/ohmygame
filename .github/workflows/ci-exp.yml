@@ -1,0 +1,67 @@
+name: CI experiment
+
+# Temporary, fork only: the recording test's first run on a fresh Windows runner, with dev's file and with the fix. Never sent upstream.
+on:
+  push:
+    branches: ["ci-exp/**"]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-exp-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  cold:
+    strategy:
+      fail-fast: false
+      matrix:
+        variant: [base, fixed]
+        n: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63, 64, 65, 66, 67, 68, 69, 70, 71, 72, 73, 74, 75, 76, 77, 78, 79, 80, 81, 82, 83, 84, 85, 86, 87, 88, 89, 90, 91, 92, 93, 94, 95, 96, 97, 98, 99, 100]
+    runs-on: windows-latest
+    timeout-minutes: 15
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - run: git config --global core.autocrlf false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 3
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+      - run: bun install --frozen-lockfile
+      - name: Browser for omg play
+        working-directory: packages/engine
+        run: bun x playwright-core install chromium-headless-shell
+      - name: dev's test file
+        if: matrix.variant == 'base'
+        run: git checkout HEAD~2 -- test/preview.test.ts
+      - name: The recording test, first run on this machine
+        run: bun x vitest run test/preview.test.ts -t "preview bridge reports record-failed"
+      - name: Three more runs
+        if: always()
+        run: |
+          for i in 1 2 3; do
+            bun x vitest run test/preview.test.ts -t "preview bridge reports record-failed" > warm-$i.txt 2>&1 || echo "WARM_FAILED $i"
+            grep -E "preview bridge reports|Tests " warm-$i.txt || true
+          done
+
+  # The fix on Linux, where the recorder picks another flavour of MP4.
+  linux:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+      - run: bun install --frozen-lockfile
+      - name: Browser for omg play
+        working-directory: packages/engine
+        run: bunx playwright-core install --with-deps chromium-headless-shell
+      - run: for i in 1 2 3 4 5; do bunx vitest run test/preview.test.ts -t "preview bridge reports record-failed"; done
