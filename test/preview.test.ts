@@ -1,5 +1,5 @@
 import { execFileSync, spawn } from "node:child_process";
-import { existsSync, linkSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, utimesSync, watch, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, linkSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, utimesSync, watch, writeFileSync } from "node:fs";
 import { setTimeout as delay } from "node:timers/promises";
 import { createServer, request as httpRequest, type ServerResponse } from "node:http";
 import os from "node:os";
@@ -2087,11 +2087,26 @@ writeFileSync("dist/index.html", "<h1>single</h1>");
         window.__chunks = [];
         window.__nextAudioContextMode = null;
         const NativeAudioContext = window.AudioContext;
+        window.__NativeAudioContext = NativeAudioContext;
+        window.__audioProbe = [];
+        window.__recorders = [];
+        const nativeState = (ctx) => Object.getOwnPropertyDescriptor(BaseAudioContext.prototype, "state").get.call(ctx);
+        const NativeMediaRecorder = window.MediaRecorder;
+        window.MediaRecorder = class extends NativeMediaRecorder {
+          constructor(stream, ...rest) {
+            super(stream, ...rest);
+            window.__recorders.push({ tracks: stream.getTracks().map((t) => t.kind + ":" + t.readyState + (t.muted ? ":muted" : "")), mimeType: this.mimeType });
+          }
+        };
         if (NativeAudioContext) {
           window.AudioContext = class extends NativeAudioContext {
             constructor(...args) {
               super(...args);
               const mode = window.__nextAudioContextMode;
+              const born = performance.now();
+              const probe = { mode, native0: nativeState(this), changes: [] };
+              window.__audioProbe.push(probe);
+              this.addEventListener("statechange", () => probe.changes.push([Math.round(performance.now() - born), nativeState(this)]));
               if (mode) {
                 window.__nextAudioContextMode = null;
                 let ready = false;
@@ -2104,8 +2119,13 @@ writeFileSync("dist/index.html", "<h1>single</h1>");
                   mode === "blocked"
                     ? () => new Promise(() => {})
                     : async () => {
+                        probe.resumeCalledAt = Math.round(performance.now() - born);
+                        probe.nativeAtResume = nativeState(this);
                         await new Promise((resolve) => setTimeout(resolve, 25));
+                        const before = performance.now();
                         await rawResume();
+                        probe.rawResumeMs = Math.round(performance.now() - before);
+                        probe.readyAt = Math.round(performance.now() - born);
                         ready = true;
                       };
               }
@@ -2137,14 +2157,45 @@ writeFileSync("dist/index.html", "<h1>single</h1>");
             await ac.close();
           }
         })()`);
+      let startedAt = 0;
+      let startMs = 0;
+      const dump = async (section: string) => {
+        if (!process.env.PROBE_OUT) return;
+        const seen = await page.evaluate<object>(`(async () => {
+          let decode;
+          const ac = new window.__NativeAudioContext();
+          try {
+            const decoded = await ac.decodeAudioData(await new Blob(window.__chunks).arrayBuffer());
+            const ch = decoded.getChannelData(0);
+            let peak = 0;
+            for (let i = 0; i < ch.length; i++) peak = Math.max(peak, Math.abs(ch[i]));
+            decode = { peak: Math.round(peak * 1000) / 1000, seconds: Math.round(decoded.duration * 1000) / 1000 };
+          } catch (error) {
+            decode = { error: String((error && error.message) || error) };
+          } finally {
+            await ac.close();
+          }
+          return {
+            audio: window.__audioProbe.splice(0),
+            recorders: window.__recorders.splice(0),
+            bytes: window.__chunks.reduce((n, b) => n + b.size, 0),
+            messages: window.__messages.map((m) => m.type + (m.size ? ":" + m.size : "")),
+            decode,
+          };
+        })()`);
+        appendFileSync(process.env.PROBE_OUT, JSON.stringify({ section, platform: process.platform, cpus: os.cpus().length, run: process.env.PROBE_RUN, startMs, ...seen }) + "\n");
+      };
       await page.goto(preview.url, { waitUntil: "load" });
       // Video-only recording when autoplay keeps the mixer AudioContext permanently suspended: records cleanly without stalling.
       await page.evaluate(`window.__nextAudioContextMode = "blocked"`);
+      startedAt = Date.now();
       await page.evaluate(`dispatchEvent(new CustomEvent("omg-host", { detail: { ohmygame: "record", action: "start" } }))`);
       await page.waitForFunction(`window.__messages.some((m) => m.type === "record-started")`);
+      startMs = Date.now() - startedAt;
       await page.waitForTimeout(300);
       await page.evaluate(`dispatchEvent(new CustomEvent("omg-host", { detail: { ohmygame: "record", action: "stop" } }))`);
       await page.waitForFunction(`window.__messages.some((m) => m.type === "record-stopped")`);
+      await dump("video-only");
       const videoOnly = await page.evaluate<{ type: string; size: number }[]>(`window.__messages`);
       expect(videoOnly.some((m) => m.type === "record-data" && m.size > 0)).toBe(true);
       expect(videoOnly.some((m) => m.type === "record-failed")).toBe(false);
@@ -2152,13 +2203,16 @@ writeFileSync("dist/index.html", "<h1>single</h1>");
       // Zero AudioContexts before start, with a fresh mixer AudioContext starting momentarily "suspended" (as on Windows)
       // until resume() resolves asynchronously, then late AudioContexts created AFTER recording starts (0 -> 2): audio is still captured.
       await page.evaluate(`(() => { window.__messages.length = 0; window.__chunks.length = 0; window.__nextAudioContextMode = "delayed"; })()`);
+      startedAt = Date.now();
       await page.evaluate(`dispatchEvent(new CustomEvent("omg-host", { detail: { ohmygame: "record", action: "start" } }))`);
       await page.waitForFunction(`window.__messages.some((m) => m.type === "record-started")`);
+      startMs = Date.now() - startedAt;
       await page.evaluate(`window.__stopLate = window.startLateAudio()`);
       await page.waitForTimeout(450);
       await page.evaluate(`dispatchEvent(new CustomEvent("omg-host", { detail: { ohmygame: "record", action: "stop" } }))`);
       await page.waitForFunction(`window.__messages.some((m) => m.type === "record-stopped")`);
       await page.evaluate(`window.__stopLate && window.__stopLate()`);
+      await dump("late");
       const lateMessages = await page.evaluate<{ type: string; size: number }[]>(`window.__messages`);
       expect(lateMessages.some((m) => m.type === "record-data" && m.size > 0)).toBe(true);
       expect(lateMessages.some((m) => m.type === "record-failed")).toBe(false);
@@ -2166,11 +2220,14 @@ writeFileSync("dist/index.html", "<h1>single</h1>");
 
       // Detached HTMLAudioElement (`new Audio("/tone.wav")`) already playing before start is captured and keeps playing after stop.
       await page.evaluate(`(() => { window.__messages.length = 0; window.__chunks.length = 0; return window.startHtmlAudio(); })()`);
+      startedAt = Date.now();
       await page.evaluate(`dispatchEvent(new CustomEvent("omg-host", { detail: { ohmygame: "record", action: "start" } }))`);
       await page.waitForFunction(`window.__messages.some((m) => m.type === "record-started")`);
+      startMs = Date.now() - startedAt;
       await page.waitForTimeout(450);
       await page.evaluate(`dispatchEvent(new CustomEvent("omg-host", { detail: { ohmygame: "record", action: "stop" } }))`);
       await page.waitForFunction(`window.__messages.some((m) => m.type === "record-stopped")`);
+      await dump("html-audio");
       expect(await decodeRecordedPeak()).toBeGreaterThan(0.1);
       expect(await page.evaluate(`!window.__bgm.paused`)).toBe(true);
       await page.evaluate(`window.__bgm.pause()`);

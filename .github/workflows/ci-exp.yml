@@ -1,0 +1,67 @@
+name: CI experiment
+
+# Temporary, fork only: what the recording test in test/preview.test.ts sees on a Windows runner. Never sent upstream.
+on:
+  push:
+    branches: ["ci-exp/**"]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-exp-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  # dev's test with logging only, and a probe that stops recordings early: alone, then inside the whole suite six times.
+  windows:
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4, 5, 6, 7, 8]
+    runs-on: windows-latest
+    timeout-minutes: 75
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - run: git config --global core.autocrlf false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: crates/omg
+      - run: bun install --frozen-lockfile
+      - name: Browser for omg play
+        working-directory: packages/engine
+        run: bun x playwright-core install chromium-headless-shell
+      - run: cargo build --manifest-path crates/omg/Cargo.toml
+      - name: The recording test alone, twenty times
+        run: |
+          mkdir -p results
+          for i in $(seq 1 20); do
+            PROBE_RUN=$i bun x vitest run test/preview.test.ts -t "preview bridge reports record-failed" > results/alone-$i.txt 2>&1 || { echo "ALONE_FAILED $i"; tail -n 30 results/alone-$i.txt; }
+          done
+          PROBE_ROUNDS=5 bun x vitest run test/zz-probe-audio.test.ts > results/alone-audio.txt 2>&1 || { echo "ALONE_AUDIO_FAILED"; tail -n 30 results/alone-audio.txt; }
+          sed 's/^/PROBE_ALONE /' results/alone.jsonl
+        env:
+          PROBE_OUT: results/alone.jsonl
+      - name: Whole suite, six times
+        run: |
+          for i in 1 2 3 4 5 6; do
+            PROBE_RUN=$i bun x vitest run --reporter=json --outputFile=results/run-$i.json > results/run-$i.log 2>&1 || true
+            tail -n 6 results/run-$i.log
+          done
+          node zz-tally.mjs results
+          sed 's/^/PROBE_SUITE /' results/suite.jsonl
+        env:
+          PROBE_OUT: results/suite.jsonl
+          PROBE_ROUNDS: "3"
+          VARIANT: base
+          SHARD: ${{ matrix.shard }}
